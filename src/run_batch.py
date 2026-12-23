@@ -29,6 +29,9 @@ async def run_batch_processing(args):
         elif args.mode == "theaters":
             await processor.process_tier("theaters")
 
+        elif args.mode == "trending":
+            await processor.process_tier("trending")
+
         elif args.mode == "popular":
             await processor.process_tier("popular")
 
@@ -108,7 +111,7 @@ Examples:
     parser.add_argument(
         "--mode",
         choices=[
-            "theaters", "popular", "recent", "all-tiers",
+            "theaters", "trending", "popular", "recent", "all-tiers",
             "specific", "update"
         ],
         default="theaters",

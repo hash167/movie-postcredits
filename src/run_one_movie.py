@@ -39,6 +39,8 @@ async def main():
             formatted.get("imdb_id"),
             movie_id=movie_id,
             overview=formatted.get("overview") or "",
+            release_date=formatted.get("release_date"),
+            details=details,
         )
         movie = EnhancedMovie(**formatted, movie_insights=insights)
         await db.upsert_movie(movie)

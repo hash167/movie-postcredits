@@ -41,6 +41,10 @@ class JSONExporter:
                 "worthStaying": movie.get("worth_staying"),
                 "spoilerFreeHint": movie.get("spoiler_free_hint"),
                 "confidence": movie.get("source_confidence", "medium"),
+                "status": movie.get("post_credits_status") or ("confirmed_yes" if movie.get("has_scene") else "unknown"),
+                "creditsRuntimeMinutes": movie.get("credits_runtime_minutes"),
+                "formatCaveat": movie.get("format_caveat"),
+                "sources": movie.get("post_credits_sources") or [],
             }
 
         easter_eggs = movie.get("easter_eggs", [])
@@ -60,10 +64,17 @@ class JSONExporter:
                 detail = (egg.get("detail") or egg.get("description") or egg.get("title") or "").strip()
                 if not detail:
                     continue
-                mapped.append({
+                item = {
                     "detail": detail,
-                    "significance": str(egg.get("significance") or "")[:50],
-                })
+                    "significance": str(egg.get("significance") or ""),
+                }
+                if egg.get("source_url"):
+                    item["sourceUrl"] = egg.get("source_url")
+                if egg.get("confidence"):
+                    item["confidence"] = egg.get("confidence")
+                if egg.get("category"):
+                    item["category"] = egg.get("category")
+                mapped.append(item)
 
         return {
             "id": movie["id"],
@@ -78,6 +89,7 @@ class JSONExporter:
             "imdbId": movie.get("imdb_id"),
             "postCredits": post_credits,
             "easterEggs": mapped,
+            "extractionStatus": movie.get("extraction_status"),
             "insightDiscussionCount": movie.get("discussion_count"),
             "discussionCount": movie.get("discussion_count"),
             "redditDiscussionCount": movie.get("discussion_count"),

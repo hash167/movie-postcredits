@@ -1,0 +1,109 @@
+# Self-hosted $0 SearXNG JSON search service for movie-postcredits
+#
+# Deploy:
+#   1. Replace CHANGE_ME_SEARXNG_SECRET below with: openssl rand -hex 32
+#   2. kubectl apply -f kubernetes/searxng.yaml
+#   3. Add to movie-api-config ConfigMap:
+#        SEARXNG_URL: "http://searxng.movie-api.svc.cluster.local:8080"
+#        SEARCH_PROVIDER: "auto"
+#
+# Keep ClusterIP only (never expose publicly without rate limiting).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: searxng-config
+  namespace: movie-api
+data:
+  settings.yml: |
+    use_default_settings: true
+    general:
+      instance_name: "movie-postcredits-search"
+      enable_metrics: false
+    search:
+      safe_search: 0
+      autocomplete: ""
+      default_lang: "en-US"
+      formats:
+        - html
+        - json
+    server:
+      port: 8080
+      bind_address: "0.0.0.0"
+      limiter: false
+      image_proxy: false
+    engines:
+      - name: google
+        disabled: false
+      - name: duckduckgo
+        disabled: false
+      - name: brave
+        disabled: false
+      - name: startpage
+        disabled: false
+      - name: wikipedia
+        disabled: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: searxng
+  namespace: movie-api
+  labels:
+    app: searxng
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: searxng
+  template:
+    metadata:
+      labels:
+        app: searxng
+    spec:
+      containers:
+        - name: searxng
+          image: searxng/searxng:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: SEARXNG_SECRET
+              value: "CHANGE_ME_SEARXNG_SECRET"
+            - name: UWSGI_WORKERS
+              value: "2"
+            - name: UWSGI_THREADS
+              value: "4"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/searxng/settings.yml
+              subPath: settings.yml
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "200m"
+            limits:
+              memory: "768Mi"
+              cpu: "1000m"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+      volumes:
+        - name: config
+          configMap:
+            name: searxng-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: searxng
+  namespace: movie-api
+spec:
+  type: ClusterIP
+  selector:
+    app: searxng
+  ports:
+    - port: 8080
+      targetPort: 8080
