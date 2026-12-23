@@ -132,22 +132,33 @@ def extract_us_release_date(details: Dict[str, Any]) -> str:
 
 
 def extract_earliest_release_date(details: Dict[str, Any]) -> str:
-    """Return the earliest worldwide release date (primary or any country release_dates entry).
+    """Return the earliest worldwide commercial release date (excluding type 1 premieres).
 
-    Used for pre-release checks so international films already out outside the US
-    are never suppressed as pre-release.
+    Prefers theatrical/digital/physical/TV releases (types 3-6), then limited
+    theatrical (type 2), falling back to TMDB's primary release_date. Used only
+    for pre-release checks so international films already commercially released
+    abroad are not suppressed while festival-only premieres still wait for release.
     """
-    candidates: List[str] = []
     primary = (details.get("release_date") or "").strip()
-    if len(primary) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", primary):
-        candidates.append(primary[:10])
+    commercial: List[str] = []
+    limited: List[str] = []
     rel_block = (details.get("release_dates") or {}).get("results") or []
     for country in rel_block:
         for entry in country.get("release_dates") or []:
             raw = (entry.get("release_date") or "").strip()
-            if len(raw) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", raw):
-                candidates.append(raw[:10])
-    return min(candidates) if candidates else primary
+            if len(raw) < 10 or not re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+                continue
+            ymd = raw[:10]
+            rtype = entry.get("type")
+            if rtype in (3, 4, 5, 6):
+                commercial.append(ymd)
+            elif rtype == 2:
+                limited.append(ymd)
+    if commercial:
+        return min(commercial)
+    if limited:
+        return min(limited)
+    return primary[:10] if len(primary) >= 10 else primary
 
 
 def extract_movie_metadata(details: Dict[str, Any]) -> Dict[str, Any]:

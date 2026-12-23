@@ -608,6 +608,74 @@ def test_international_film_preserves_primary_year_and_worldwide_release():
     assert is_pre_release(extract_earliest_release_date(details)) is False
 
 
+def test_festival_premiere_excluded_and_release_window_uses_us_or_primary(monkeypatch):
+    from datetime import date, timedelta
+    from src.tmdb_client import extract_earliest_release_date
+
+    # Case 1: Film only had a festival premiere (type 1) in the past; commercial release is still in the future.
+    past_festival = (date.today() - timedelta(days=90)).isoformat()
+    future_wide = (date.today() + timedelta(days=60)).isoformat()
+    festival_only_details = {
+        "id": 999002,
+        "title": "Festival Hit",
+        "release_date": future_wide,
+        "release_dates": {
+            "results": [
+                {"iso_3166_1": "FR", "release_dates": [{"type": 1, "release_date": f"{past_festival}T00:00:00.000Z"}]},
+                {"iso_3166_1": "US", "release_dates": [{"type": 3, "release_date": f"{future_wide}T00:00:00.000Z"}]},
+            ]
+        },
+        "credits": {"cast": [], "crew": []},
+        "keywords": {"keywords": []},
+    }
+    assert extract_earliest_release_date(festival_only_details) == future_wide
+    assert is_pre_release(extract_earliest_release_date(festival_only_details)) is True
+
+    # Case 2: Film premiered at a festival in May, wide theatrical release in US in Dec.
+    # Specialists (AfterCredits /YYYY/MM/) and stale-article filter must receive the US theatrical date, not May premiere.
+    mi = MovieInsights()
+    seen_spec_dates = []
+    seen_fetch_dates = []
+
+    async def fake_wiki(*a, **kw):
+        return None
+
+    async def fake_spec(*a, **kw):
+        seen_spec_dates.append(kw.get("release_date"))
+        return []
+
+    async def fake_search(*a, **kw):
+        return [SearchHit(url="https://slashfilm.com/festival-hit-eggs/", title="Easter Eggs")]
+
+    async def fake_fetch(*a, **kw):
+        seen_fetch_dates.append(kw.get("release_date"))
+        return ([], {"ok": 0, "blocked": 0, "short": 0, "pre_release_skipped": 0, "error": 0})
+
+    monkeypatch.setattr(mi.wiki, "fetch_movie_context", fake_wiki)
+    monkeypatch.setattr(mi.specialists, "fetch_verdicts", fake_spec)
+    monkeypatch.setattr(mi.search, "search_movie_articles", fake_search)
+    monkeypatch.setattr(mi.search, "search_fallback_articles", lambda *a, **kw: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(mi.fetcher, "fetch_hits", fake_fetch)
+
+    released_details = {
+        "id": 999003,
+        "title": "Festival Hit",
+        "release_date": "2026-09-01",
+        "release_dates": {
+            "results": [
+                {"iso_3166_1": "FR", "release_dates": [{"type": 1, "release_date": "2026-05-14T00:00:00.000Z"}]},
+                {"iso_3166_1": "FR", "release_dates": [{"type": 3, "release_date": "2026-09-01T00:00:00.000Z"}]},
+                {"iso_3166_1": "US", "release_dates": [{"type": 3, "release_date": "2026-12-18T00:00:00.000Z"}]},
+            ]
+        },
+        "credits": {"cast": [], "crew": []},
+        "keywords": {"keywords": []},
+    }
+    asyncio.run(mi.scrape_movie_insights("Festival Hit", year=2026, details=released_details))
+    assert seen_spec_dates == ["2026-12-18"]
+    assert seen_fetch_dates == ["2026-12-18"]
+
+
 def test_ollama_timeout_does_not_trigger_trimmed_prompt_retry(monkeypatch):
     from src.context_builder import ContextPacket
     from src.movie_insights import OllamaExtractError

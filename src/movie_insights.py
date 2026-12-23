@@ -437,6 +437,7 @@ class MovieInsights:
                 print(f"  ⚠️  TMDB details failed: {e}", flush=True)
 
         worldwide_release_date: Optional[str] = release_date
+        release_window_date: Optional[str] = release_date
         if tmdb_details:
             meta = extract_movie_metadata(tmdb_details)
             keywords = meta["keywords"]
@@ -448,13 +449,16 @@ class MovieInsights:
             director = meta["director"]
             primary_rel = meta.get("release_date") or ""
             earliest_rel = meta.get("earliest_release_date") or primary_rel
-            # Keep primary release date as identity; judge pre-release on earliest worldwide date
+            us_rel = meta.get("us_release_date") or ""
+            # Keep primary release date as identity; judge pre-release on earliest commercial worldwide date
             release_date = release_date or primary_rel or earliest_rel or None
-            date_candidates = [
-                d[:10] for d in (release_date, primary_rel, earliest_rel)
-                if d and len(d) >= 10
-            ]
-            worldwide_release_date = min(date_candidates) if date_candidates else release_date
+            worldwide_release_date = earliest_rel or release_date
+            # For specialist URLs (e.g. AfterCredits /YYYY/MM/) and stale pre-release article filtering,
+            # prefer the US commercial date when it is already released, else primary release_date.
+            if us_rel and not is_pre_release(us_rel):
+                release_window_date = us_rel
+            else:
+                release_window_date = primary_rel or release_date or us_rel or None
             imdb_id = imdb_id or meta["imdb_id"]
             if not overview:
                 overview = tmdb_details.get("overview") or ""
@@ -472,7 +476,7 @@ class MovieInsights:
 
         tmdb_credits = self._credits_from_keywords(keywords)
 
-        # Guard: Pre-release movies (by earliest worldwide release) should not waste LLM/search on trailer speculation
+        # Guard: Pre-release movies (by earliest commercial worldwide release) should not waste LLM/search on trailer speculation
         if is_pre_release(worldwide_release_date):
             print(f"  ⏳ Pre-release movie ({worldwide_release_date}); skipping extraction", flush=True)
             diagnostics["pre_release"] = True
@@ -504,7 +508,7 @@ class MovieInsights:
         spec_task = self.specialists.fetch_verdicts(
             movie_title,
             year=year,
-            release_date=worldwide_release_date or release_date,
+            release_date=release_window_date or release_date,
             imdb_id=imdb_id,
             aliases=aliases,
         )
@@ -545,7 +549,7 @@ class MovieInsights:
             extra_verdicts = await self.specialists.fetch_verdicts(
                 movie_title,
                 year=year,
-                release_date=worldwide_release_date or release_date,
+                release_date=release_window_date or release_date,
                 imdb_id=imdb_id,
                 aliases=aliases,
                 extra_urls=extra_spec_urls,
@@ -566,7 +570,7 @@ class MovieInsights:
         spec_urls = {v.url for v in specialist_verdicts}
         article_hits = [h for h in hits if h.url not in spec_urls]
         fetched_articles, fetch_stats = await self.fetcher.fetch_hits(
-            article_hits, release_date=worldwide_release_date or release_date, max_articles=7
+            article_hits, release_date=release_window_date or release_date, max_articles=7
         )
 
         actor_names = [(c.get("name") or "").strip() for c in cast_rows[:12] if c.get("name")]
@@ -596,7 +600,7 @@ class MovieInsights:
             )
             if fb_hits:
                 fb_articles, fb_stats = await self.fetcher.fetch_hits(
-                    fb_hits, release_date=worldwide_release_date or release_date, max_articles=4
+                    fb_hits, release_date=release_window_date or release_date, max_articles=4
                 )
                 for k, v in fb_stats.items():
                     fetch_stats[k] = fetch_stats.get(k, 0) + v
