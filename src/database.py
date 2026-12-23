@@ -105,7 +105,17 @@ class DatabaseManager:
         )
 
         await conn.execute(
-            "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'unknown'"
+            "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS status VARCHAR(30)"
+        )
+        await conn.execute(
+            "ALTER TABLE post_credits ALTER COLUMN status DROP DEFAULT"
+        )
+        await conn.execute(
+            """
+            UPDATE post_credits
+            SET status = 'confirmed_yes'
+            WHERE has_scene IS TRUE AND (status IS NULL OR status = 'unknown')
+            """
         )
         await conn.execute(
             "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS credits_runtime_minutes INTEGER"
@@ -223,6 +233,20 @@ class DatabaseManager:
                     datetime.now(),
                 )
                 if movie.movie_insights:
+                    if movie.movie_insights.extraction_status == "pre_release":
+                        existing_has_content = await conn.fetchval(
+                            """
+                            SELECT EXISTS(SELECT 1 FROM easter_eggs WHERE movie_id = $1)
+                                OR EXISTS(
+                                    SELECT 1 FROM post_credits
+                                    WHERE movie_id = $1
+                                      AND (has_scene IS TRUE OR status IN ('confirmed_yes', 'confirmed_no'))
+                                )
+                            """,
+                            movie.id,
+                        )
+                        if existing_has_content:
+                            return
                     pc = movie.movie_insights.post_credits
                     mid_cred = pc.mid_credits or (
                         pc.descriptions[0] if len(pc.descriptions) > 0 else None
@@ -412,8 +436,13 @@ class DatabaseManager:
         Existing queued/running rows are left alone (idempotent).
         A done row is re-queued only on explicit refresh or when the
         caller says the movie still needs insights.
+        A failed row respects a 30-minute cooldown unless explicitly refreshed,
+        and preserves its attempt count on automatic cooldown probes so a
+        permanently failing title cannot burn a full 3-attempt CPU retry
+        budget on every search.
         """
         requeue_done = bool(refresh or requeue_if_done)
+        explicit_refresh = bool(refresh)
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
@@ -423,15 +452,26 @@ class DatabaseManager:
                     status = 'queued',
                     title = EXCLUDED.title,
                     year = EXCLUDED.year,
-                    attempts = CASE WHEN extract_jobs.status IN ('done', 'failed') THEN 0 ELSE extract_jobs.attempts END,
+                    attempts = CASE
+                        WHEN extract_jobs.status = 'done' OR $5::boolean THEN 0
+                        ELSE extract_jobs.attempts
+                    END,
                     finished_at = NULL
-                WHERE extract_jobs.status = 'failed'
+                WHERE (
+                        extract_jobs.status = 'failed'
+                        AND (
+                            $5::boolean
+                            OR extract_jobs.finished_at IS NULL
+                            OR extract_jobs.finished_at < NOW() - INTERVAL '30 minutes'
+                        )
+                      )
                    OR (extract_jobs.status = 'done' AND $4::boolean)
                 """,
                 movie_id,
                 title,
                 year,
                 requeue_done,
+                explicit_refresh,
             )
 
     async def reclaim_stale_jobs(self) -> Dict:

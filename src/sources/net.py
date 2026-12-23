@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import socket
@@ -63,6 +64,23 @@ def is_public_http_url(url: str) -> bool:
     return bool(addrs) and all(public_ip(ip) for ip in addrs)
 
 
+async def async_is_public_http_url(url: str) -> bool:
+    """Non-blocking version of is_public_http_url for async callers."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return public_ip(ip)
+    except ValueError:
+        pass
+    addrs = await asyncio.to_thread(resolved_addrs, host)
+    return bool(addrs) and all(public_ip(ip) for ip in addrs)
+
+
 async def get_public(
     client: httpx.AsyncClient,
     url: str,
@@ -73,7 +91,7 @@ async def get_public(
     """GET an http(s) URL and refuse private, link-local, or bad redirects."""
     current = url
     for _ in range(hops + 1):
-        if not is_public_http_url(current):
+        if not await async_is_public_http_url(current):
             return None
         kwargs = {"headers": headers} if headers else {}
         response = await client.get(current, **kwargs)

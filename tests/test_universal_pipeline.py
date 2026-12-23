@@ -550,3 +550,227 @@ def test_end_to_end_pipeline_with_mocked_sources_and_ollama(monkeypatch):
     assert len(res.easter_eggs) == 2
     assert res.easter_eggs[0].source_url == "https://slashfilm.com/dune-part-three-rain-lynch/"
     assert res.easter_eggs[1].source_url == "https://en.wikipedia.org/wiki/Dune:_Part_Three"
+
+
+# ---------------------------------------------------------------------------
+# AgentFlow PR #13 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_specialist_url_matching_uses_exact_hostname():
+    from src.sources.post_credits_specialists import (
+        parse_specialist_url,
+        specialist_source_for_url,
+    )
+
+    assert specialist_source_for_url("https://runpee.com/some-movie/") == "runpee"
+    assert specialist_source_for_url("https://www.runpee.com/some-movie/") == "runpee"
+    assert specialist_source_for_url("https://aftercredits.com/2026/12/movie/") == "aftercredits"
+    assert specialist_source_for_url("https://mediastinger.com/movie-2026/") == "mediastinger"
+
+    # Untrusted hosts containing specialist domain names in path/query/prefix MUST be rejected
+    spoof_urls = [
+        "https://evil.example/runpee.com-movie/",
+        "https://evil.example/?ref=aftercredits.com",
+        "https://notrunpee.com/movie/",
+        "https://evilmediastinger.com/movie/",
+    ]
+    spoof_html = "<html><body><h1>Movie (2026)</h1><p>Anything Extra? Yes, there is a scene after the credits.</p></body></html>"
+    for bad in spoof_urls:
+        assert specialist_source_for_url(bad) is None
+        assert parse_specialist_url(bad, spoof_html, expected_year=2026) is None
+
+
+def test_international_film_preserves_primary_year_and_worldwide_release():
+    from src.tmdb_client import TMDBClient, extract_earliest_release_date
+
+    # Film released in France in 2025, scheduled for US theatrical release in 2027
+    details = {
+        "id": 999001,
+        "title": "Anatomy of a Sequel",
+        "original_title": "Anatomie d'une suite",
+        "release_date": "2025-11-12",
+        "release_dates": {
+            "results": [
+                {"iso_3166_1": "FR", "release_dates": [{"type": 3, "release_date": "2025-11-12T00:00:00.000Z"}]},
+                {"iso_3166_1": "US", "release_dates": [{"type": 3, "release_date": "2027-02-19T00:00:00.000Z"}]},
+            ]
+        },
+        "credits": {"cast": [], "crew": []},
+        "keywords": {"keywords": []},
+    }
+    client = TMDBClient()
+    formatted = client.format_movie(details, tier="recent")
+    # Primary identity year & release_date must NOT shift to the later 2027 US release
+    assert formatted["release_date"] == "2025-11-12"
+    assert formatted["year"] == 2025
+    assert extract_earliest_release_date(details) == "2025-11-12"
+    assert is_pre_release(extract_earliest_release_date(details)) is False
+
+
+def test_ollama_timeout_does_not_trigger_trimmed_prompt_retry(monkeypatch):
+    from src.context_builder import ContextPacket
+    from src.movie_insights import OllamaExtractError
+
+    monkeypatch.setenv("OLLAMA_HOST", "http://ollama.test:11434")
+    mi = MovieInsights()
+
+    calls = []
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url)
+        raise httpx.ReadTimeout("read timed out")
+
+    transport = httpx.MockTransport(timeout_handler)
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport))
+
+    big_packet = ContextPacket(
+        prompt_context="A" * 20000,
+        source_map={1: "https://example.com/a"},
+        source_texts={1: "A" * 20000},
+        articles_for_validation=[("https://example.com/a", "A" * 20000)],
+    )
+    with pytest.raises(OllamaExtractError) as exc_info:
+        asyncio.run(mi.extract_from_ollama("Big Movie", 2026, big_packet))
+    assert exc_info.value.retryable_with_trim is False
+    assert len(calls) == 1  # Must NOT issue a second 420s trimmed retry on timeout!
+
+    # Now verify JSON parse error on a >16K prompt DOES trigger one trimmed retry
+    parse_calls = []
+
+    def bad_json_then_ok(request: httpx.Request) -> httpx.Response:
+        parse_calls.append(len(request.content))
+        if len(parse_calls) == 1:
+            return httpx.Response(200, json={"done_reason": "length", "message": {"content": "{broken"}})
+        ok = {"post_credits": {"status": "unknown", "has_mid_credits": False, "has_post_credits": False, "scene_count": 0, "confidence": "low"}, "easter_eggs": []}
+        return httpx.Response(200, json={"done_reason": "stop", "message": {"content": json.dumps(ok)}})
+
+    transport2 = httpx.MockTransport(bad_json_then_ok)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport2))
+    _pc, _eggs, reason = asyncio.run(mi.extract_from_ollama("Big Movie", 2026, big_packet))
+    assert reason == "stop"
+    assert len(parse_calls) == 2
+    assert parse_calls[1] < parse_calls[0]
+
+
+def test_searxng_manifest_pins_image_and_uses_secret_ref():
+    manifest = open("kubernetes/searxng.yaml", encoding="utf-8").read()
+    assert "searxng/searxng:latest" not in manifest
+    assert "CHANGE_ME_SEARXNG_SECRET" not in manifest
+    assert "secretKeyRef:" in manifest
+    assert "name: searxng-secret" in manifest
+
+
+def test_postgres_status_backfill_pre_release_preservation_and_failed_cooldown():
+    import os
+
+    dsn = os.environ.get(
+        "TEST_DATABASE_URL",
+        "postgresql://moviesync:test-only-db@127.0.0.1:5432/moviesync",
+    )
+    if "127.0.0.1" not in dsn and "localhost" not in dsn:
+        pytest.skip("refusing non-local database")
+    asyncpg = pytest.importorskip("asyncpg")
+
+    from src import config
+    from src.database import DatabaseManager
+    from src.models import EasterEgg, EnhancedMovie, MovieInsightsData, PostCreditsScene
+    from tests.test_schema_startup import _reset
+
+    async def run():
+        try:
+            conn = await asyncpg.connect(dsn)
+        except Exception:
+            pytest.skip("local test postgres not reachable")
+            return
+        try:
+            await _reset(conn)
+            # Seed legacy rows BEFORE running schema migration:
+            # id=10 has has_scene=TRUE, id=11 has has_scene=FALSE
+            await conn.execute(
+                "INSERT INTO movies (id, title, year) VALUES (10, 'Legacy Yes', 2024), (11, 'Legacy No', 2024)"
+            )
+            await conn.execute(
+                "INSERT INTO post_credits (movie_id, has_scene, scene_count) VALUES (10, TRUE, 1), (11, FALSE, 0)"
+            )
+        finally:
+            await conn.close()
+
+        config.settings.database_url = dsn
+        db = DatabaseManager()
+        await db.connect()
+        try:
+            # 1) Legacy has_scene=TRUE backfilled to 'confirmed_yes'; has_scene=FALSE stays NULL (not 'unknown')
+            row10 = await db.get_movie_by_id(10)
+            row11 = await db.get_movie_by_id(11)
+            assert row10["post_credits_status"] == "confirmed_yes"
+            assert row11["post_credits_status"] is None
+
+            # 2) Pre-release upsert must NOT wipe existing easter eggs or confirmed post_credits
+            seeded = EnhancedMovie(
+                id=20,
+                title="World Premiere Film",
+                year=2025,
+                release_date="2025-11-12",
+                tier="on-demand",
+                movie_insights=MovieInsightsData(
+                    easter_eggs=[EasterEgg(detail="Existing egg", significance="Sig", confidence="high")],
+                    post_credits=PostCreditsScene(has_scene=True, scene_count=1, status="confirmed_yes"),
+                    extraction_status="complete",
+                ),
+            )
+            await db.upsert_movie(seeded)
+            pre_rel = EnhancedMovie(
+                id=20,
+                title="World Premiere Film",
+                year=2025,
+                release_date="2025-11-12",
+                tier="on-demand",
+                movie_insights=MovieInsightsData(
+                    easter_eggs=[],
+                    post_credits=PostCreditsScene(has_scene=False, scene_count=0, status="unknown"),
+                    extraction_status="pre_release",
+                ),
+            )
+            await db.upsert_movie(pre_rel)
+            preserved = await db.get_movie_by_id(20)
+            assert preserved["has_scene"] is True
+            assert preserved["post_credits_status"] == "confirmed_yes"
+            assert len(json.loads(preserved["easter_eggs"])) == 1
+
+            # 3) Failed job cooldown & attempt preservation
+            await db.pool.execute(
+                """
+                INSERT INTO extract_jobs (movie_id, title, year, status, attempts, finished_at)
+                VALUES (30, 'Failing Movie', 2026, 'failed', 3, NOW())
+                """
+            )
+            # Immediate regular search enqueue must NOT requeue within 30-minute cooldown
+            await db.enqueue_extract(30, "Failing Movie", 2026, refresh=False)
+            st = await db.pool.fetchrow("SELECT status, attempts FROM extract_jobs WHERE movie_id = 30")
+            assert st["status"] == "failed"
+            assert st["attempts"] == 3
+
+            # After 30-minute cooldown, regular enqueue requeues WITHOUT resetting attempts to 0
+            await db.pool.execute(
+                "UPDATE extract_jobs SET finished_at = NOW() - INTERVAL '31 minutes' WHERE movie_id = 30"
+            )
+            await db.enqueue_extract(30, "Failing Movie", 2026, refresh=False)
+            st2 = await db.pool.fetchrow("SELECT status, attempts FROM extract_jobs WHERE movie_id = 30")
+            assert st2["status"] == "queued"
+            assert st2["attempts"] == 3
+
+            # Explicit refresh=True DOES requeue immediately AND resets attempts to 0
+            await db.pool.execute(
+                "UPDATE extract_jobs SET status = 'failed', attempts = 3, finished_at = NOW() WHERE movie_id = 30"
+            )
+            await db.enqueue_extract(30, "Failing Movie", 2026, refresh=True)
+            st3 = await db.pool.fetchrow("SELECT status, attempts FROM extract_jobs WHERE movie_id = 30")
+            assert st3["status"] == "queued"
+            assert st3["attempts"] == 0
+        finally:
+            await db.close()
+
+    asyncio.run(run())
+

@@ -335,21 +335,41 @@ def parse_mediastinger_html(
     return verdict
 
 
+_SPECIALIST_DOMAINS: Tuple[Tuple[str, str], ...] = (
+    ("runpee.com", "runpee"),
+    ("aftercredits.com", "aftercredits"),
+    ("mediastinger.com", "mediastinger"),
+)
+
+
+def specialist_source_for_url(url: str) -> Optional[str]:
+    """Return specialist source name only when the URL hostname matches the domain."""
+    from urllib.parse import urlparse
+
+    host = (urlparse(url or "").hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    for domain, source_name in _SPECIALIST_DOMAINS:
+        if host == domain or host.endswith("." + domain):
+            return source_name
+    return None
+
+
 def parse_specialist_url(
     url: str,
     html: str,
     expected_year: Optional[int] = None,
     expected_imdb_id: Optional[str] = None,
 ) -> Optional[SpecialistVerdict]:
-    """Dispatch HTML to the matching specialist parser based on domain."""
-    low_url = (url or "").lower()
-    if "runpee.com" in low_url:
+    """Dispatch HTML to the matching specialist parser based on parsed hostname."""
+    source = specialist_source_for_url(url)
+    if source == "runpee":
         return parse_runpee_html(html, url, expected_year=expected_year)
-    if "aftercredits.com" in low_url:
+    if source == "aftercredits":
         return parse_aftercredits_html(
             html, url, expected_year=expected_year, expected_imdb_id=expected_imdb_id
         )
-    if "mediastinger.com" in low_url:
+    if source == "mediastinger":
         return parse_mediastinger_html(html, url, expected_year=expected_year)
     return None
 
@@ -431,17 +451,11 @@ class PostCreditsSpecialists:
         candidates = self._candidate_urls(title, year, release_date, aliases)
         seen_urls = {u for _, u in candidates}
         for u in extra_urls or []:
-            low = (u or "").lower()
-            if u in seen_urls:
+            if not u or u in seen_urls:
                 continue
-            if "runpee.com" in low:
-                candidates.append(("runpee", u))
-                seen_urls.add(u)
-            elif "aftercredits.com" in low:
-                candidates.append(("aftercredits", u))
-                seen_urls.add(u)
-            elif "mediastinger.com" in low:
-                candidates.append(("mediastinger", u))
+            src = specialist_source_for_url(u)
+            if src:
+                candidates.append((src, u))
                 seen_urls.add(u)
 
         if not candidates:

@@ -36,6 +36,7 @@ from src.sources.post_credits_specialists import (
     PostCreditsSpecialists,
     SpecialistVerdict,
     merge_post_credits,
+    specialist_source_for_url,
 )
 from src.sources.search_client import (
     SKIP_HOSTS,
@@ -52,6 +53,10 @@ from src.tmdb_client import extract_movie_metadata, generate_title_aliases
 
 class OllamaExtractError(RuntimeError):
     """Ollama timed out or returned an error. Not the same as zero eggs."""
+
+    def __init__(self, message: str, *, retryable_with_trim: bool = False):
+        super().__init__(message)
+        self.retryable_with_trim = retryable_with_trim
 
 
 TMDB_POST_CREDITS = 179430
@@ -264,22 +269,47 @@ class MovieInsights:
                 done_reason = str(data.get("done_reason") or "stop")
                 span.set_attribute("ollama.done_reason", done_reason)
                 raw = (data.get("message") or {}).get("content") or "{}"
-                parsed_obj = json.loads(raw) if isinstance(raw, str) else raw
+                try:
+                    parsed_obj = json.loads(raw) if isinstance(raw, str) else raw
 
-                # Handle legacy/loose shape where model returns just {"easter_eggs": [...]} or [...]
-                if isinstance(parsed_obj, list):
-                    parsed_obj = {"post_credits": {}, "easter_eggs": parsed_obj}
-                elif isinstance(parsed_obj, dict) and "post_credits" not in parsed_obj:
-                    parsed_obj["post_credits"] = {}
+                    # Handle legacy/loose shape where model returns just {"easter_eggs": [...]} or [...]
+                    if isinstance(parsed_obj, list):
+                        parsed_obj = {"post_credits": {}, "easter_eggs": parsed_obj}
+                    elif isinstance(parsed_obj, dict) and "post_credits" not in parsed_obj:
+                        parsed_obj["post_credits"] = {}
 
-                output = MovieExtractionOutput.model_validate(parsed_obj)
+                    output = MovieExtractionOutput.model_validate(parsed_obj)
+                except Exception as parse_err:
+                    record_ollama_duration((time.monotonic() - t0) * 1000)
+                    print(
+                        f"  ⚠️  Ollama parse/schema error (done_reason={done_reason}): "
+                        f"{type(parse_err).__name__}: {parse_err!r}",
+                        flush=True,
+                    )
+                    raise OllamaExtractError(
+                        f"{type(parse_err).__name__}: {parse_err}",
+                        retryable_with_trim=True,
+                    ) from parse_err
+
+                if done_reason == "length" and not output.easter_eggs:
+                    record_ollama_duration((time.monotonic() - t0) * 1000)
+                    raise OllamaExtractError(
+                        "Ollama output truncated (done_reason=length)",
+                        retryable_with_trim=True,
+                    )
+
                 span.set_attribute("easter_eggs.raw_count", len(output.easter_eggs))
                 record_ollama_duration((time.monotonic() - t0) * 1000)
                 return output, done_reason
+            except OllamaExtractError:
+                raise
             except Exception as e:
                 record_ollama_duration((time.monotonic() - t0) * 1000)
                 print(f"  ⚠️  Ollama failed: {type(e).__name__}: {e!r}", flush=True)
-                raise OllamaExtractError(f"{type(e).__name__}: {e}") from e
+                raise OllamaExtractError(
+                    f"{type(e).__name__}: {e}",
+                    retryable_with_trim=False,
+                ) from e
 
     def _convert_extracted_eggs(
         self,
@@ -330,9 +360,10 @@ class MovieInsights:
                 prompt=prompt,
                 source_count=len(packet.source_map),
             )
-        except OllamaExtractError:
-            # If the full context hit a parse/truncation error on a very large prompt, retry with a tighter budget
-            if len(prompt) > 16000:
+        except OllamaExtractError as exc:
+            # Retry with a tighter context only on JSON parse/schema failure or
+            # output truncation (done_reason=length) — never on timeouts or transport errors.
+            if exc.retryable_with_trim and len(prompt) > 16000:
                 trimmed_packet = ContextPacket(
                     prompt_context=packet.prompt_context[:14000],
                     source_map=packet.source_map,
@@ -405,6 +436,7 @@ class MovieInsights:
             except Exception as e:
                 print(f"  ⚠️  TMDB details failed: {e}", flush=True)
 
+        worldwide_release_date: Optional[str] = release_date
         if tmdb_details:
             meta = extract_movie_metadata(tmdb_details)
             keywords = meta["keywords"]
@@ -414,7 +446,15 @@ class MovieInsights:
             wikidata_id = meta["wikidata_id"]
             franchise = meta["franchise"]
             director = meta["director"]
-            release_date = release_date or meta["us_release_date"]
+            primary_rel = meta.get("release_date") or ""
+            earliest_rel = meta.get("earliest_release_date") or primary_rel
+            # Keep primary release date as identity; judge pre-release on earliest worldwide date
+            release_date = release_date or primary_rel or earliest_rel or None
+            date_candidates = [
+                d[:10] for d in (release_date, primary_rel, earliest_rel)
+                if d and len(d) >= 10
+            ]
+            worldwide_release_date = min(date_candidates) if date_candidates else release_date
             imdb_id = imdb_id or meta["imdb_id"]
             if not overview:
                 overview = tmdb_details.get("overview") or ""
@@ -432,11 +472,11 @@ class MovieInsights:
 
         tmdb_credits = self._credits_from_keywords(keywords)
 
-        # Guard: Pre-release movies should not waste LLM/search on trailer speculation
-        if is_pre_release(release_date):
-            print(f"  ⏳ Pre-release movie ({release_date}); skipping extraction", flush=True)
+        # Guard: Pre-release movies (by earliest worldwide release) should not waste LLM/search on trailer speculation
+        if is_pre_release(worldwide_release_date):
+            print(f"  ⏳ Pre-release movie ({worldwide_release_date}); skipping extraction", flush=True)
             diagnostics["pre_release"] = True
-            diagnostics["release_date"] = release_date
+            diagnostics["release_date"] = worldwide_release_date
             return MovieInsightsData(
                 easter_eggs=[],
                 post_credits=PostCreditsScene(
@@ -444,7 +484,7 @@ class MovieInsights:
                     scene_count=0,
                     descriptions=[],
                     worth_staying=None,
-                    spoiler_free_hint=f"Not yet released (scheduled {release_date}). Check back on release day.",
+                    spoiler_free_hint=f"Not yet released (scheduled {worldwide_release_date}). Check back on release day.",
                     status="unknown",
                     confidence="low",
                     sources=[],
@@ -464,7 +504,7 @@ class MovieInsights:
         spec_task = self.specialists.fetch_verdicts(
             movie_title,
             year=year,
-            release_date=release_date,
+            release_date=worldwide_release_date or release_date,
             imdb_id=imdb_id,
             aliases=aliases,
         )
@@ -496,19 +536,16 @@ class MovieInsights:
 
         # If search discovered specialist URLs not matched by direct slugs, parse them too
         existing_spec_sources = {v.source_name for v in specialist_verdicts}
-        extra_spec_urls = [
-            h.url for h in hits
-            if (
-                ("runpee.com" in h.url.lower() and "runpee" not in existing_spec_sources)
-                or ("aftercredits.com" in h.url.lower() and "aftercredits" not in existing_spec_sources)
-                or ("mediastinger.com" in h.url.lower() and "mediastinger" not in existing_spec_sources)
-            )
-        ]
+        extra_spec_urls = []
+        for h in hits:
+            src_name = specialist_source_for_url(h.url)
+            if src_name and src_name not in existing_spec_sources:
+                extra_spec_urls.append(h.url)
         if extra_spec_urls:
             extra_verdicts = await self.specialists.fetch_verdicts(
                 movie_title,
                 year=year,
-                release_date=release_date,
+                release_date=worldwide_release_date or release_date,
                 imdb_id=imdb_id,
                 aliases=aliases,
                 extra_urls=extra_spec_urls,
@@ -529,7 +566,7 @@ class MovieInsights:
         spec_urls = {v.url for v in specialist_verdicts}
         article_hits = [h for h in hits if h.url not in spec_urls]
         fetched_articles, fetch_stats = await self.fetcher.fetch_hits(
-            article_hits, release_date=release_date, max_articles=7
+            article_hits, release_date=worldwide_release_date or release_date, max_articles=7
         )
 
         actor_names = [(c.get("name") or "").strip() for c in cast_rows[:12] if c.get("name")]
@@ -559,7 +596,7 @@ class MovieInsights:
             )
             if fb_hits:
                 fb_articles, fb_stats = await self.fetcher.fetch_hits(
-                    fb_hits, release_date=release_date, max_articles=4
+                    fb_hits, release_date=worldwide_release_date or release_date, max_articles=4
                 )
                 for k, v in fb_stats.items():
                     fetch_stats[k] = fetch_stats.get(k, 0) + v

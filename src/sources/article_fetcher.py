@@ -17,9 +17,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import httpx
 from bs4 import BeautifulSoup
 
-from src.sources.net import UA, get_public, is_public_http_url
+from src.sources.net import UA, async_is_public_http_url, get_public
 from src.sources.search_client import SearchHit, domain_priority
-from src.telemetry import record_article_fetch
+
+try:
+    from src.telemetry import record_article_fetch
+except Exception:  # pragma: no cover - optional telemetry guard
+    record_article_fetch = None  # type: ignore[assignment]
 
 try:
     import trafilatura
@@ -188,7 +192,7 @@ class ArticleFetcher:
         }
 
     async def _fetch_via_jina(self, client: httpx.AsyncClient, url: str) -> Optional[str]:
-        if not self.jina_enabled or not is_public_http_url(url):
+        if not self.jina_enabled or not await async_is_public_http_url(url):
             return None
         try:
             r = await client.get(
@@ -214,7 +218,11 @@ class ArticleFetcher:
             if r is None:
                 stats["blocked"] += 1
                 return None
-            record_article_fetch(r.status_code)
+            if record_article_fetch is not None:
+                try:
+                    record_article_fetch(r.status_code)
+                except Exception:
+                    pass
             if r.status_code != 200:
                 stats["blocked"] += 1
                 # Optional Jina fallback only on blocked high-priority press domains
@@ -236,7 +244,7 @@ class ArticleFetcher:
                 return None
 
             final_url = str(r.url)
-            if not is_public_http_url(final_url):
+            if not await async_is_public_http_url(final_url):
                 return None
 
             cleaned, page_title, extracted_date = extract_clean_article(r.text, final_url)

@@ -131,8 +131,27 @@ def extract_us_release_date(details: Dict[str, Any]) -> str:
     return best_theatrical or best_digital or best_any_us or primary
 
 
+def extract_earliest_release_date(details: Dict[str, Any]) -> str:
+    """Return the earliest worldwide release date (primary or any country release_dates entry).
+
+    Used for pre-release checks so international films already out outside the US
+    are never suppressed as pre-release.
+    """
+    candidates: List[str] = []
+    primary = (details.get("release_date") or "").strip()
+    if len(primary) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", primary):
+        candidates.append(primary[:10])
+    rel_block = (details.get("release_dates") or {}).get("results") or []
+    for country in rel_block:
+        for entry in country.get("release_dates") or []:
+            raw = (entry.get("release_date") or "").strip()
+            if len(raw) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+                candidates.append(raw[:10])
+    return min(candidates) if candidates else primary
+
+
 def extract_movie_metadata(details: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract normalized identity, cast, keywords, aliases, and release date from TMDB details."""
+    """Extract normalized identity, cast, keywords, aliases, and release dates from TMDB details."""
     title = (details.get("title") or "").strip()
     original_title = (details.get("original_title") or "").strip() or None
 
@@ -179,12 +198,16 @@ def extract_movie_metadata(details: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(g, dict) and g.get("name")
     ]
 
+    primary_release = (details.get("release_date") or "").strip()
     us_release = extract_us_release_date(details)
+    earliest_release = extract_earliest_release_date(details)
 
     return {
         "title": title,
         "original_title": original_title,
         "aliases": aliases,
+        "release_date": primary_release,
+        "earliest_release_date": earliest_release,
         "us_release_date": us_release,
         "wikidata_id": wikidata_id,
         "imdb_id": imdb_id,
@@ -390,7 +413,7 @@ class TMDBClient:
 
     def format_movie(self, movie_data: Dict, tier: str) -> Dict:
         meta = extract_movie_metadata(movie_data)
-        release_date = meta["us_release_date"] or movie_data.get("release_date") or ""
+        release_date = (movie_data.get("release_date") or "").strip() or meta["earliest_release_date"] or ""
         year = 0
         if release_date and len(release_date) >= 4:
             try:

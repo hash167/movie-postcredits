@@ -98,26 +98,11 @@ async def main():
                 ):
                     movie_row = await run_claimed_job(db, tmdb, extractor, job)
                     await db.mark_job_done(job["id"], job["attempts"])
-                raw_eggs = (movie_row or {}).get("easter_eggs") if isinstance(movie_row, dict) else []
-                if isinstance(raw_eggs, str):
-                    try:
-                        import json as _json
-                        raw_eggs = _json.loads(raw_eggs)
-                    except Exception:
-                        raw_eggs = []
-                eggs_count = len(raw_eggs) if isinstance(raw_eggs, list) else 0
-                record_extract_job(
-                    "done",
-                    (asyncio.get_event_loop().time() - t0) * 1000,
-                    eggs_count=eggs_count,
-                )
-                print(
-                    f"job done id={job['id']} movie_id={job['movie_id']} "
-                    f"eggs={eggs_count} worker={WORKER_ID}",
-                    flush=True,
-                )
             except Exception as e:
-                record_extract_job("error", (asyncio.get_event_loop().time() - t0) * 1000)
+                try:
+                    record_extract_job("error", (asyncio.get_event_loop().time() - t0) * 1000)
+                except Exception:
+                    pass
                 print(
                     f"job error id={job['id']} movie_id={job['movie_id']} "
                     f"attempts={job['attempts']}: {type(e).__name__}: {e}",
@@ -128,6 +113,28 @@ async def main():
                     job["id"],
                     job["attempts"],
                     telemetry.redact_text(f"{type(e).__name__}: {e}"),  # tmdb-redact 2026-10-24
+                )
+            else:
+                raw_eggs = (movie_row or {}).get("easter_eggs") if isinstance(movie_row, dict) else []
+                if isinstance(raw_eggs, str):
+                    try:
+                        import json as _json
+                        raw_eggs = _json.loads(raw_eggs)
+                    except Exception:
+                        raw_eggs = []
+                eggs_count = len(raw_eggs) if isinstance(raw_eggs, list) else 0
+                try:
+                    record_extract_job(
+                        "done",
+                        (asyncio.get_event_loop().time() - t0) * 1000,
+                        eggs_count=eggs_count,
+                    )
+                except Exception:
+                    pass
+                print(
+                    f"job done id={job['id']} movie_id={job['movie_id']} "
+                    f"eggs={eggs_count} worker={WORKER_ID}",
+                    flush=True,
                 )
     finally:
         await db.close()

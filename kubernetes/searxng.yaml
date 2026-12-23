@@ -1,7 +1,9 @@
 # Self-hosted $0 SearXNG JSON search service for movie-postcredits
 #
 # Deploy:
-#   1. Replace CHANGE_ME_SEARXNG_SECRET below with: openssl rand -hex 32
+#   1. Create the secret with a random 32-byte hex key:
+#        kubectl -n movie-api create secret generic searxng-secret \
+#          --from-literal=secret-key="$(openssl rand -hex 32)"
 #   2. kubectl apply -f kubernetes/searxng.yaml
 #   3. Add to movie-api-config ConfigMap:
 #        SEARXNG_URL: "http://searxng.movie-api.svc.cluster.local:8080"
@@ -63,12 +65,15 @@ spec:
     spec:
       containers:
         - name: searxng
-          image: searxng/searxng:latest
+          image: searxng/searxng:2026.12.23-83df62b08
           ports:
             - containerPort: 8080
           env:
             - name: SEARXNG_SECRET
-              value: "CHANGE_ME_SEARXNG_SECRET"
+              valueFrom:
+                secretKeyRef:
+                  name: searxng-secret
+                  key: secret-key
             - name: UWSGI_WORKERS
               value: "2"
             - name: UWSGI_THREADS

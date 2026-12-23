@@ -51,7 +51,7 @@ async def fill_insights(db, tmdb, extractor, movie_id, movie_data, year, poster,
             print(f"TMDB details fallback failed: {e}")
 
     meta = extract_movie_metadata(full_movie) if tmdb_details else {}
-    release_date = meta.get("us_release_date") or full_movie.get("release_date")
+    release_date = (full_movie.get("release_date") or "").strip() or meta.get("earliest_release_date") or None
     year = year_from({"year": full_movie.get("year"), "release_date": release_date}, year) or 0
     poster = poster_url(full_movie, tmdb.image_base) or poster
 

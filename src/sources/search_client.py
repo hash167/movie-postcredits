@@ -9,6 +9,7 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from dataclasses import dataclass
@@ -168,6 +169,11 @@ def usable_url(href: str, *, allow_spam_check: bool = True) -> str:
     return url
 
 
+async def async_usable_url(href: str, *, allow_spam_check: bool = True) -> str:
+    """Non-blocking variant of usable_url for async search providers."""
+    return await asyncio.to_thread(usable_url, href, allow_spam_check=allow_spam_check)
+
+
 def domain_priority(url: str) -> int:
     host = _host_of(url)
     if host in PRIORITY_DOMAINS:
@@ -257,7 +263,7 @@ class SearchClient:
         hits: List[SearchHit] = []
         for item in (data.get("results") or [])[:15]:
             raw_url = (item.get("url") or "").strip()
-            clean = usable_url(raw_url)
+            clean = await async_usable_url(raw_url)
             if not clean:
                 continue
             pub = item.get("publishedDate") or item.get("pubdate") or None
@@ -289,7 +295,7 @@ class SearchClient:
         data = r.json() or {}
         hits: List[SearchHit] = []
         for item in (data.get("organic") or [])[:12]:
-            clean = usable_url(item.get("link") or "")
+            clean = await async_usable_url(item.get("link") or "")
             if not clean:
                 continue
             hit = SearchHit(
@@ -322,7 +328,7 @@ class SearchClient:
         results = ((data.get("web") or {}).get("results")) or []
         hits: List[SearchHit] = []
         for item in results[:12]:
-            clean = usable_url(item.get("url") or "")
+            clean = await async_usable_url(item.get("url") or "")
             if not clean:
                 continue
             hit = SearchHit(
@@ -360,7 +366,7 @@ class SearchClient:
             )
             if r.status_code == 200 and "anomaly-modal" not in r.text:
                 for href in _ddg_hrefs(r.text):
-                    clean = usable_url(href)
+                    clean = await async_usable_url(href)
                     if clean and clean not in seen:
                         seen.add(clean)
                         h = SearchHit(url=clean, query_kind=kind)
@@ -386,7 +392,7 @@ class SearchClient:
                 )
                 if br.status_code == 200:
                     for href in _brave_hrefs(br.text):
-                        clean = usable_url(href)
+                        clean = await async_usable_url(href)
                         if clean and clean not in seen:
                             seen.add(clean)
                             h = SearchHit(url=clean, query_kind=kind)
