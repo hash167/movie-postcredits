@@ -1,26 +1,27 @@
-"""Validate Ollama-extracted easter eggs before upsert/serve.
+"""Validate LLM-extracted easter eggs before upsert/serve.
 
-Check order (first failure drops the egg, unless a safe cast correction applies):
-
+Check order (first failure drops the egg):
 1. Non-empty detail
-2. Overview / foreign-franchise filter (insight_filters.egg_fits_overview)
-3. Cast grounding — actor↔character claims vs TMDB credits
-4. Source grounding — claim must be supportable from fetched article text;
-   strip or reject unsupported significance fluff (Aquaman/Guardians-style nods)
+2. Source-grounded foreign-franchise guard (drops ungrounded cross-franchise hallucinations
+   while preserving genuine references present in fetched on-topic articles)
+3. Cast grounding — multi-role & source-aware actor<->character verification vs TMDB+Wikipedia credits
+4. Evidence-quote / source grounding — verifies verbatim evidence_quote or distinctive content
+   tokens against the cited source article(s), strips unsupported significance fluff
 5. Prefer real easter eggs over bare plot/character bios
-
-Fail behavior: drop the egg (log reason). Cast mismatches are never rewritten
-— role attributes in the same sentence are often swapped too.
+6. Cross-source deduplication & confidence promotion when corroborated
 """
 
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.insight_filters import _fold, egg_fits_overview
+from src.insight_filters import (
+    _fold,
+    egg_fits_overview,
+    egg_has_ungrounded_foreign_franchise,
+)
 
 _STOP = {
     "the", "and", "for", "from", "with", "that", "this", "into", "over",
@@ -28,6 +29,8 @@ _STOP = {
     "as", "his", "her", "their", "who", "was", "are", "been", "being",
     "character", "appears", "plays", "role", "scene", "after", "before",
     "about", "when", "where", "which", "while", "during", "between",
+    "also", "they", "them", "that", "from", "into", "more", "most",
+    "very", "some", "such", "than", "then", "there", "these", "those",
 }
 
 _EGG_MARKERS = (
@@ -55,6 +58,13 @@ _EGG_MARKERS = (
     "callback",
     "payoff",
     "foreshadow",
+    "tribute",
+    "dedication",
+    "soundtrack",
+    "costume",
+    "motif",
+    "symbol",
+    "archive footage",
 )
 
 _SIGNIFICANCE_FLUFF = (
@@ -112,21 +122,27 @@ class ValidationResult:
 
 def cast_from_tmdb(credits_cast: Sequence[Dict[str, Any]]) -> List[CastMember]:
     out: List[CastMember] = []
+    seen = set()
     for row in credits_cast or []:
         actor = (row.get("name") or "").strip()
         character = (row.get("character") or "").strip()
         if not actor:
             continue
-        # Drop credit parentheses like "James Hale (young)"
         character = re.sub(r"\s*\([^)]*\)\s*", " ", character).strip()
-        out.append(CastMember(actor=actor, character=character))
+        # Split multi-role slash strings (e.g. "Victor von Doom / Doctor Doom")
+        roles = [r.strip() for r in re.split(r"\s*/\s*|\s*;\s*", character) if r.strip()] or [character]
+        for role in roles:
+            key = (_fold(actor), _fold(role))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(CastMember(actor=actor, character=role))
     return out
 
 
 def _name_in_text(name_fold: str, blob: str) -> bool:
     if not name_fold or len(name_fold) < 3:
         return False
-    # Word-boundary-ish: avoid matching "jon" inside "jonathan" via spaces
     return f" {name_fold} " in f" {blob} " or blob.startswith(name_fold + " ") or blob.endswith(" " + name_fold)
 
 
@@ -138,7 +154,6 @@ def _find_cast_mentions(detail: str, cast: Sequence[CastMember]) -> Tuple[List[C
     for m in cast:
         if _name_in_text(m.actor_fold, blob):
             actors.append(m)
-        # Match full character or distinctive first/last token (len>=4)
         if m.character_fold and _name_in_text(m.character_fold, blob):
             chars.append(m)
         else:
@@ -146,12 +161,12 @@ def _find_cast_mentions(detail: str, cast: Sequence[CastMember]) -> Tuple[List[C
                 if len(tok) >= 4 and _name_in_text(tok, blob):
                     chars.append(m)
                     break
-    # de-dupe preserving order
+
     def uniq(items: List[CastMember]) -> List[CastMember]:
         seen = set()
         out = []
         for i in items:
-            key = i.actor_fold
+            key = (i.actor_fold, i.character_fold)
             if key in seen:
                 continue
             seen.add(key)
@@ -167,7 +182,6 @@ def _explicit_actor_char_pairs(detail: str) -> List[Tuple[str, str]]:
         for m in pat.finditer(detail or ""):
             actor = (m.group("actor") or "").strip()
             char = (m.group("char") or "").strip()
-            # Trim trailing punctuation / conjunctions
             char = re.sub(r"[,:;].*$", "", char).strip()
             if actor and char:
                 pairs.append((actor, char))
@@ -183,7 +197,6 @@ def _char_matches_member(char_name: str, member: CastMember) -> bool:
     toks = [t for t in re.findall(r"[a-z0-9]+", cf) if len(t) >= 3 and t not in _STOP]
     if not toks:
         return False
-    # All tokens of the claim appear in the credit character
     return all(t in member.character_fold for t in toks) and any(len(t) >= 4 for t in toks)
 
 
@@ -192,45 +205,89 @@ def _actor_matches_member(actor_name: str, member: CastMember) -> bool:
     return bool(af) and (af == member.actor_fold or member.actor_fold.endswith(" " + af) or af in member.actor_fold.split())
 
 
+def _pair_supported_in_corpus(actor_name: str, char_name: str, corpus_folded: str) -> bool:
+    """True if the exact actor + past/meta character pairing appears close together in source text."""
+    if not corpus_folded:
+        return False
+    af = _fold(actor_name)
+    cf = _fold(char_name)
+    if not af or not cf:
+        return False
+    # Check if an explicit "actor ... char" window appears in the article itself
+    a_last = af.split()[-1]
+    c_toks = [t for t in re.findall(r"[a-z0-9]+", cf) if len(t) >= 4 and t not in _STOP]
+    if len(a_last) < 3 or not c_toks:
+        return False
+    for m in re.finditer(re.escape(a_last), corpus_folded):
+        window = corpus_folded[max(0, m.start() - 120): m.end() + 160]
+        if all(t in window for t in c_toks):
+            return True
+    return False
+
+
 def check_cast_grounding(
     detail: str,
     cast: Sequence[CastMember],
+    *,
+    corpus_folded: str = "",
 ) -> Tuple[bool, Optional[str], Optional[str]]:
-    """Return (ok, reason_if_fail, corrected_detail_or_None)."""
+    """Return (ok, reason_if_fail, corrected_detail_or_None).
+
+    Supports multi-role actors (all roles for an actor are checked before rejecting)
+    and explicitly sourced meta-references to an actor's past roles (when the claimed
+    character does NOT belong to a different cast member in this film).
+    """
     if not cast or not detail:
         return True, None, None
 
     explicit = _explicit_actor_char_pairs(detail)
     if explicit:
         for actor_name, char_name in explicit:
-            actor_mem = next((m for m in cast if _actor_matches_member(actor_name, m)), None)
-            if actor_mem is None:
-                continue  # unknown actor name; don't fail solely on that
-            if _char_matches_member(char_name, actor_mem):
-                continue  # correct pairing
-            # Actor↔character swap (or wrong pairing): drop. Do not auto-rewrite —
-            # role bios in the same sentence are often swapped too (Wrecking Crew).
-            real = actor_mem.character or "?"
+            actor_mems = [m for m in cast if _actor_matches_member(actor_name, m)]
+            if not actor_mems:
+                continue  # unknown/uncredited cameo actor; don't fail solely on that
+            if any(_char_matches_member(char_name, m) for m in actor_mems):
+                continue  # matches one of this actor's roles!
+            # Check if the claimed character actually belongs to a DIFFERENT actor in this film
+            other_owner = next(
+                (
+                    m for m in cast
+                    if m.actor_fold not in {a.actor_fold for a in actor_mems}
+                    and _char_matches_member(char_name, m)
+                ),
+                None,
+            )
+            if other_owner is None and corpus_folded and _pair_supported_in_corpus(actor_name, char_name, corpus_folded):
+                # Meta-reference to an actor's past/external role explicitly stated in source
+                continue
+            real = " / ".join(dict.fromkeys(m.character for m in actor_mems if m.character)) or "?"
             return False, f"cast mismatch: {actor_name} ≠ {char_name} (TMDB: {real})", None
         return True, None, None
 
     # Implicit: egg mentions both an actor and a character that belong to different people
     actors, chars = _find_cast_mentions(detail, cast)
     if actors and chars:
+        detail_f = _fold(detail)
+        # Group all character tokens belonging to each mentioned actor
+        actor_all_tokens: Dict[str, set] = {}
+        for m in cast:
+            actor_all_tokens.setdefault(m.actor_fold, set()).update(m.character_tokens)
+
         for a in actors:
+            a_toks = actor_all_tokens.get(a.actor_fold, set())
+            a_char_mentioned = any(
+                _name_in_text(tok, detail_f) for tok in a_toks if len(tok) >= 4
+            )
             for c in chars:
                 if a.actor_fold == c.actor_fold:
-                    continue  # same person — actor's own character mentioned
-                # Actor A mentioned alongside character belonging to B → suspicious
-                # Only fail when the character token is clearly B's and not also in A's name/character
-                if any(tok in _fold(detail) for tok in c.character_tokens if len(tok) >= 4):
-                    # If A's character is NOT also mentioned, this is a swap smell
-                    a_char_mentioned = any(
-                        _name_in_text(tok, _fold(detail))
-                        for tok in a.character_tokens
-                        if len(tok) >= 4
-                    )
+                    continue
+                if any(_name_in_text(tok, detail_f) for tok in c.character_tokens if len(tok) >= 4):
                     if not a_char_mentioned:
+                        # Allow if the source explicitly discusses actor A interacting with/referencing character C
+                        if corpus_folded and _pair_supported_in_corpus(a.actor, c.character, corpus_folded):
+                            # Still block obvious possessive swaps ("Actor A's character, Char C") — caught above
+                            if not re.search(r"\bcharacter\b|\bplays\b|\bportrays\b", detail_f):
+                                continue
                         return (
                             False,
                             f"cast swap smell: {a.actor} with {c.character} "
@@ -247,14 +304,45 @@ def _content_tokens(text: str) -> set[str]:
     }
 
 
+def _quote_matches_text(quote: str, source_text: str) -> bool:
+    """True if an evidence_quote appears (exact or >=70% window recall) inside source_text."""
+    q_norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", _fold(quote))).strip()
+    if len(q_norm) < 12:
+        return False
+    s_norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", _fold(source_text))).strip()
+    if q_norm in s_norm:
+        return True
+    q_toks = [t for t in q_norm.split() if len(t) >= 4 and t not in _STOP]
+    if len(q_toks) < 3:
+        return False
+    # Check sliding token windows of size ~2x quote length in source
+    s_words = s_norm.split()
+    if not s_words:
+        return False
+    q_set = set(q_toks)
+    # Fast anchor check: require >=70% of quote content tokens present in corpus first
+    s_set = set(s_words)
+    if len(q_set & s_set) / len(q_set) < 0.70:
+        return False
+    win = max(len(q_norm.split()) * 2, 20)
+    step = max(1, win // 3)
+    for i in range(0, len(s_words), step):
+        chunk = set(s_words[i: i + win])
+        if len(q_set & chunk) / len(q_set) >= 0.70:
+            return True
+    return False
+
+
 def check_source_grounding(
     detail: str,
     significance: str,
     articles: Sequence[Tuple[str, str]],
+    *,
+    evidence_quote: Optional[str] = None,
+    preferred_url: Optional[str] = None,
 ) -> Tuple[bool, Optional[str], str, Optional[str]]:
     """Return (ok, reason, cleaned_significance, matched_source_url)."""
     if not articles:
-        # No articles → cannot ground; keep only if we somehow got here (shouldn't)
         return False, "no articles to ground against", "", None
 
     corpus = "\n".join(t for _, t in articles)
@@ -266,44 +354,63 @@ def check_source_grounding(
         return False, "empty detail tokens", "", None
 
     detail_f = _fold(detail)
-    # Reject invented franchise significance stuffed into the detail itself
     for mark in _SIGNIFICANCE_FLUFF:
         m = mark.strip()
         if m and m in detail_f and m not in corpus_f:
             return False, f"unsupported franchise claim in detail ({m})", "", None
 
-    # Require a solid fraction of distinctive detail tokens to appear in sources
+    # 1. Check verbatim evidence_quote first (best grounding signal when LLM paraphrases cleanly)
+    quote_verified_url: Optional[str] = None
+    if evidence_quote:
+        # Check preferred cited source first, then all articles
+        ordered = list(articles)
+        if preferred_url:
+            ordered.sort(key=lambda pair: 0 if pair[0] == preferred_url else 1)
+        for u, txt in ordered:
+            if _quote_matches_text(evidence_quote, txt):
+                quote_verified_url = u
+                break
+
+    # 2. Token overlap grounding
     overlap = detail_toks & corpus_toks
     substring_hits = sum(1 for t in detail_toks if t in corpus_f)
     support = max(len(overlap), substring_hits)
     ratio = support / max(len(detail_toks), 1)
-    need = max(3, min(5, (len(detail_toks) + 1) // 2))
-    if support < need or ratio < 0.45:
-        return False, f"detail not grounded in articles ({support}/{len(detail_toks)} tokens)", "", None
+
+    if quote_verified_url:
+        # Quote verified verbatim in source; still require minimal topical overlap (2 tokens)
+        if support < 2:
+            return False, f"detail disconnected from cited quote ({support}/{len(detail_toks)})", "", None
+    else:
+        need = max(3, min(5, (len(detail_toks) + 1) // 2))
+        min_ratio = 0.38 if support >= 5 else 0.45
+        if support < need or ratio < min_ratio:
+            return False, f"detail not grounded in articles ({support}/{len(detail_toks)} tokens)", "", None
 
     # Significance fluff: drop unsupported franchise nods
     sig = (significance or "").strip()
     sig_f = _fold(sig)
     if sig and any(mark.strip() in sig_f for mark in _SIGNIFICANCE_FLUFF):
         if not any(mark.strip() in corpus_f for mark in _SIGNIFICANCE_FLUFF if mark.strip() in sig_f):
-            sig = ""  # strip unsupported fluff rather than keeping it
+            sig = ""
 
-    # If significance has distinctive tokens absent from corpus AND detail, strip it
     if sig:
         sig_toks = _content_tokens(sig) - detail_toks
         if sig_toks and not (sig_toks & corpus_toks):
-            # All unique sig tokens missing from sources → strip
             if len(sig_toks - corpus_toks) >= max(2, len(sig_toks) // 2):
                 sig = ""
 
-    # Pick a best-matching source URL (most token overlap)
-    best_url = None
-    best_score = -1
-    for url, text in articles:
-        score = len(detail_toks & _content_tokens(text))
-        if score > best_score:
-            best_score = score
-            best_url = url
+    # Pick best-matching source URL
+    best_url = quote_verified_url
+    if not best_url:
+        best_score = -1
+        for url, text in articles:
+            score = len(detail_toks & _content_tokens(text))
+            if preferred_url and url == preferred_url:
+                score += 1
+            if score > best_score:
+                best_score = score
+                best_url = url
 
     return True, None, sig, best_url
 
@@ -315,7 +422,6 @@ def looks_like_plot_bio(detail: str) -> bool:
         return True
     if any(m in blob for m in _EGG_MARKERS):
         return False
-    # "X's character, Y, is a ..." / "X plays Y, a suspended detective"
     bioish = bool(
         re.search(
             r"\bcharacter\b.*\bis (a|an|the)\b|\bplays\b.*\bis (a|an|the)\b|"
@@ -327,6 +433,47 @@ def looks_like_plot_bio(detail: str) -> bool:
     return bioish
 
 
+def deduplicate_eggs(eggs: Sequence[Any]) -> List[Any]:
+    """Merge near-duplicate easter eggs across sources and boost corroborated confidence."""
+    kept: List[Any] = []
+    kept_tokens: List[set] = []
+
+    for egg in eggs:
+        detail = (getattr(egg, "detail", None) or "").strip()
+        toks = _content_tokens(detail)
+        if not toks:
+            continue
+        merged = False
+        for idx, existing_toks in enumerate(kept_tokens):
+            inter = len(toks & existing_toks)
+            union = len(toks | existing_toks)
+            smaller = min(len(toks), len(existing_toks))
+            jaccard = inter / max(union, 1)
+            contain = inter / max(smaller, 1)
+            if jaccard >= 0.50 or (smaller >= 4 and contain >= 0.72):
+                existing = kept[idx]
+                # Promote confidence when corroborated by a different source URL
+                u_new = getattr(egg, "source_url", None)
+                u_old = getattr(existing, "source_url", None)
+                if u_new and u_old and u_new != u_old:
+                    try:
+                        existing.confidence = "high"
+                    except Exception:
+                        pass
+                # Keep the richer detail if new one is significantly more informative
+                if len(detail) > len(getattr(existing, "detail", "") or "") + 30:
+                    try:
+                        existing.detail = detail
+                    except Exception:
+                        pass
+                merged = True
+                break
+        if not merged:
+            kept.append(egg)
+            kept_tokens.append(toks)
+    return kept
+
+
 def validate_egg(
     egg: Any,
     *,
@@ -335,17 +482,31 @@ def validate_egg(
     cast: Sequence[CastMember],
     articles: Sequence[Tuple[str, str]],
     prefer_eggs: bool = True,
+    franchise: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[str], bool]:
     """Validate one egg. Returns (egg_or_None, drop_reason, was_corrected)."""
     detail = (getattr(egg, "detail", None) or "").strip()
     significance = (getattr(egg, "significance", None) or "").strip()
+    evidence_quote = (getattr(egg, "evidence_quote", None) or "").strip() or None
+    preferred_url = (getattr(egg, "source_url", None) or "").strip() or None
+
     if not detail:
         return None, "empty detail", False
 
-    if not egg_fits_overview(detail, title, overview or ""):
-        return None, "overview/foreign-franchise filter", False
+    corpus_folded = _fold("\n".join(t for _, t in articles)) if articles else ""
 
-    ok, reason, corrected = check_cast_grounding(detail, cast)
+    if articles:
+        # Source-grounded franchise check: only drop ungrounded foreign-franchise hallucinations
+        bad_franchise = egg_has_ungrounded_foreign_franchise(
+            detail, title, overview or "", corpus_folded, franchise=franchise
+        )
+        if bad_franchise:
+            return None, f"ungrounded foreign franchise ({bad_franchise})", False
+    else:
+        if not egg_fits_overview(detail, title, overview or ""):
+            return None, "overview/foreign-franchise filter", False
+
+    ok, reason, corrected = check_cast_grounding(detail, cast, corpus_folded=corpus_folded)
     was_corrected = False
     if not ok:
         return None, reason or "cast grounding failed", False
@@ -357,7 +518,13 @@ def validate_egg(
         except Exception:
             pass
 
-    ok, reason, cleaned_sig, source_url = check_source_grounding(detail, significance, articles)
+    ok, reason, cleaned_sig, source_url = check_source_grounding(
+        detail,
+        significance,
+        articles,
+        evidence_quote=evidence_quote,
+        preferred_url=preferred_url,
+    )
     if not ok:
         return None, reason or "source grounding failed", was_corrected
 
@@ -385,6 +552,8 @@ def validate_eggs(
     cast: Sequence[CastMember] | Sequence[Dict[str, Any]],
     articles: Sequence[Tuple[str, str]],
     prefer_eggs: bool = True,
+    franchise: Optional[str] = None,
+    deduplicate: bool = True,
 ) -> ValidationResult:
     if cast and isinstance(cast[0], dict):
         cast_members = cast_from_tmdb(cast)  # type: ignore[arg-type]
@@ -400,6 +569,7 @@ def validate_eggs(
             cast=cast_members,
             articles=articles,
             prefer_eggs=prefer_eggs,
+            franchise=franchise,
         )
         if kept is None:
             result.dropped.append((egg, reason or "rejected"))
@@ -412,4 +582,6 @@ def validate_eggs(
                     f"  corrected cast in egg: {(getattr(kept, 'detail', '') or '')[:90]}",
                     flush=True,
                 )
+    if deduplicate and len(result.kept) > 1:
+        result.kept = deduplicate_eggs(result.kept)
     return result

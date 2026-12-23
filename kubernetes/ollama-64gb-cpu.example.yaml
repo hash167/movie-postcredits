@@ -1,0 +1,35 @@
+# Recommended Ollama + movie-api ConfigMap settings for a 64 GB RAM CPU-only Linux host.
+#
+# Model recommendations (Mixture-of-Experts = only 3B active params per token on CPU!):
+#   - Shared 64 GB node (running K8s + Postgres + MinIO + Ollama):
+#       ollama pull qwen3.6:35b-a3b   (~21 GB RAM, leaves ~40 GB for OS/K8s/KV cache)
+#   - Dedicated 64 GB Ollama host:
+#       ollama pull qwen4:35b-a3b     (~37 GB RAM, flagship quality, hybrid attention)
+#   - Lighter fallback:
+#       ollama pull qwen3:30b         (~19 GB RAM, 3B active MoE)
+#
+# Ollama systemd/container environment variables (set on your Ollama host):
+#   OLLAMA_NUM_PARALLEL=1          # Serialize CPU inference so 2 extract workers don't thrash CPU
+#   OLLAMA_MAX_LOADED_MODELS=1     # Keep 1 MoE model resident cleanly in RAM
+#   OLLAMA_FLASH_ATTENTION=1       # Lower KV cache overhead at 24K-32K context
+#   OLLAMA_KV_CACHE_TYPE=q8_0      # Cuts KV cache memory ~50% with negligible quality loss
+#   OLLAMA_KEEP_ALIVE=30m          # Avoid reloading 21-37 GB weights between searches
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: movie-api-pipeline-config-example
+  namespace: movie-api
+data:
+  # Point at the in-cluster SearXNG service from kubernetes/searxng.yaml ($0)
+  SEARXNG_URL: "http://searxng.movie-api.svc.cluster.local:8080"
+  SEARCH_PROVIDER: "auto"
+
+  # 64 GB CPU Linux Ollama tuning
+  OLLAMA_MODEL: "qwen3.6:35b-a3b"
+  OLLAMA_NUM_CTX: "24576"
+  OLLAMA_NUM_PREDICT: "3072"
+  OLLAMA_THINK: "false"
+
+  # Bump to trigger automatic background refresh of legacy 0-egg rows on search
+  PIPELINE_VERSION: "2"

@@ -1,6 +1,9 @@
-import asyncpg
-from typing import List, Dict, Optional
+import json
 from datetime import datetime
+from typing import Dict, List, Optional
+
+import asyncpg
+
 from src.config import settings
 from src.models import EnhancedMovie
 
@@ -18,7 +21,7 @@ class DatabaseManager:
         await self.ensure_schema()
 
     async def ensure_schema(self):
-        """Create tables the image expects if a fresh/partial DB is missing them.
+        """Create tables/columns the image expects if a fresh/partial DB is missing them.
 
         One transaction holds a session advisory lock so overlapping API and
         worker startups do not interleave CREATE/DROP VIEW. The lock releases
@@ -82,10 +85,64 @@ class DatabaseManager:
             ON movie_insights (movie_id)
             """
         )
+
+        # Idempotent schema upgrades for Phase 1 & Phase 2 provenance/citations
         await conn.execute("DROP VIEW IF EXISTS movies_complete")
         await conn.execute(
             "ALTER TABLE easter_eggs ALTER COLUMN significance TYPE TEXT"
         )
+        await conn.execute(
+            "ALTER TABLE easter_eggs ADD COLUMN IF NOT EXISTS confidence VARCHAR(50)"
+        )
+        await conn.execute(
+            "ALTER TABLE easter_eggs ADD COLUMN IF NOT EXISTS source_url TEXT"
+        )
+        await conn.execute(
+            "ALTER TABLE easter_eggs ADD COLUMN IF NOT EXISTS category VARCHAR(50)"
+        )
+        await conn.execute(
+            "ALTER TABLE easter_eggs ADD COLUMN IF NOT EXISTS evidence_quote TEXT"
+        )
+
+        await conn.execute(
+            "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS status VARCHAR(30)"
+        )
+        await conn.execute(
+            "ALTER TABLE post_credits ALTER COLUMN status DROP DEFAULT"
+        )
+        await conn.execute(
+            """
+            UPDATE post_credits
+            SET status = 'confirmed_yes'
+            WHERE has_scene IS TRUE AND (status IS NULL OR status = 'unknown')
+            """
+        )
+        await conn.execute(
+            "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS credits_runtime_minutes INTEGER"
+        )
+        await conn.execute(
+            "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS format_caveat TEXT"
+        )
+        await conn.execute(
+            "ALTER TABLE post_credits ADD COLUMN IF NOT EXISTS sources TEXT[]"
+        )
+
+        await conn.execute(
+            "ALTER TABLE movie_insights ADD COLUMN IF NOT EXISTS pipeline_version INTEGER DEFAULT 1"
+        )
+        await conn.execute(
+            "ALTER TABLE movie_insights ADD COLUMN IF NOT EXISTS extraction_status VARCHAR(30) DEFAULT 'complete'"
+        )
+        await conn.execute(
+            "ALTER TABLE movie_insights ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0"
+        )
+        await conn.execute(
+            "ALTER TABLE movie_insights ADD COLUMN IF NOT EXISTS source_urls TEXT[]"
+        )
+        await conn.execute(
+            "ALTER TABLE movie_insights ADD COLUMN IF NOT EXISTS diagnostics JSONB"
+        )
+
         await conn.execute(
             """
             CREATE VIEW movies_complete AS
@@ -108,11 +165,24 @@ class DatabaseManager:
                 pc.worth_staying,
                 pc.spoiler_free_hint,
                 pc.source_confidence,
+                pc.status AS post_credits_status,
+                pc.credits_runtime_minutes,
+                pc.format_caveat,
+                pc.sources AS post_credits_sources,
                 ri.discussion_count,
                 ri.scraped_at AS reddit_scraped_at,
+                ri.pipeline_version,
+                ri.extraction_status,
+                ri.article_count,
+                ri.source_urls AS insight_source_urls,
+                ri.diagnostics,
                 ( SELECT json_agg(json_build_object(
                       'detail', COALESCE(ee.description, ee.title::text),
-                      'significance', ee.significance)) AS json_agg
+                      'title', ee.title,
+                      'significance', ee.significance,
+                      'confidence', ee.confidence,
+                      'source_url', ee.source_url,
+                      'category', ee.category)) AS json_agg
                    FROM easter_eggs ee
                   WHERE ee.movie_id = m.id) AS easter_eggs
             FROM movies m
@@ -138,11 +208,15 @@ class DatabaseManager:
                               $10, $11, $12)
                     ON CONFLICT (id) DO UPDATE SET
                         title=EXCLUDED.title,
-                        poster_path=EXCLUDED.poster_path,
-                        overview=EXCLUDED.overview,
+                        year=COALESCE(NULLIF(EXCLUDED.year, 0), movies.year),
+                        release_date=COALESCE(NULLIF(EXCLUDED.release_date, ''), movies.release_date),
+                        runtime_minutes=COALESCE(NULLIF(EXCLUDED.runtime_minutes, 0), movies.runtime_minutes),
+                        poster_path=COALESCE(EXCLUDED.poster_path, movies.poster_path),
+                        overview=COALESCE(NULLIF(EXCLUDED.overview, ''), movies.overview),
                         vote_average=EXCLUDED.vote_average,
                         popularity=EXCLUDED.popularity,
                         tier=EXCLUDED.tier,
+                        imdb_id=COALESCE(NULLIF(EXCLUDED.imdb_id, ''), movies.imdb_id),
                         updated_at=EXCLUDED.updated_at
                     """,
                     movie.id,
@@ -159,22 +233,39 @@ class DatabaseManager:
                     datetime.now(),
                 )
                 if movie.movie_insights:
+                    if movie.movie_insights.extraction_status == "pre_release":
+                        existing_has_content = await conn.fetchval(
+                            """
+                            SELECT EXISTS(SELECT 1 FROM easter_eggs WHERE movie_id = $1)
+                                OR EXISTS(
+                                    SELECT 1 FROM post_credits
+                                    WHERE movie_id = $1
+                                      AND (has_scene IS TRUE OR status IN ('confirmed_yes', 'confirmed_no'))
+                                )
+                            """,
+                            movie.id,
+                        )
+                        if existing_has_content:
+                            return
                     pc = movie.movie_insights.post_credits
-                    mid_cred = (
-                        pc.descriptions[0] if len(pc.descriptions) > 0
-                        else None
+                    mid_cred = pc.mid_credits or (
+                        pc.descriptions[0] if len(pc.descriptions) > 0 else None
                     )
-                    post_cred = (
-                        pc.descriptions[1] if len(pc.descriptions) > 1
-                        else None
+                    post_cred = pc.post_credits or (
+                        pc.descriptions[1] if len(pc.descriptions) > 1 else None
                     )
+                    pc_status = pc.status or (
+                        "confirmed_yes" if pc.has_scene else "unknown"
+                    )
+                    pc_conf = pc.confidence or "medium"
                     await conn.execute(
                         """
                         INSERT INTO post_credits (
                             movie_id, has_scene, scene_count, mid_credits,
                             post_credits, worth_staying, spoiler_free_hint,
-                            source_confidence
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                            source_confidence, status, credits_runtime_minutes,
+                            format_caveat, sources
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                         ON CONFLICT (movie_id) DO UPDATE SET
                             has_scene=EXCLUDED.has_scene,
                             scene_count=EXCLUDED.scene_count,
@@ -182,7 +273,11 @@ class DatabaseManager:
                             post_credits=EXCLUDED.post_credits,
                             worth_staying=EXCLUDED.worth_staying,
                             spoiler_free_hint=EXCLUDED.spoiler_free_hint,
-                            source_confidence=EXCLUDED.source_confidence
+                            source_confidence=EXCLUDED.source_confidence,
+                            status=EXCLUDED.status,
+                            credits_runtime_minutes=EXCLUDED.credits_runtime_minutes,
+                            format_caveat=EXCLUDED.format_caveat,
+                            sources=EXCLUDED.sources
                         """,
                         movie.id,
                         pc.has_scene,
@@ -191,7 +286,11 @@ class DatabaseManager:
                         post_cred,
                         pc.worth_staying,
                         pc.spoiler_free_hint,
-                        "medium",
+                        pc_conf,
+                        pc_status,
+                        pc.credits_runtime_minutes,
+                        pc.format_caveat,
+                        list(pc.sources or []),
                     )
                     # A finished scrape replaces the egg set, including when
                     # validation kept none. A raised pipeline never reaches here.
@@ -199,33 +298,51 @@ class DatabaseManager:
                         "DELETE FROM easter_eggs WHERE movie_id=$1", movie.id
                     )
                     for egg in movie.movie_insights.easter_eggs:
-                        title = (egg.detail or "")[:200] or "Easter egg"
+                        egg_title = (egg.title or egg.detail or "")[:200] or "Easter egg"
                         significance = egg.significance or ""
                         await conn.execute(
                             """
                             INSERT INTO easter_eggs (
-                                movie_id, title, description, significance
-                            ) VALUES ($1, $2, $3, $4)
+                                movie_id, title, description, significance,
+                                confidence, source_url, category, evidence_quote
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                             """,
                             movie.id,
-                            title,
+                            egg_title,
                             egg.detail,
                             significance,
+                            egg.confidence or "medium",
+                            egg.source_url,
+                            egg.category,
+                            egg.evidence_quote,
                         )
                     disc_count = movie.movie_insights.discussion_count
+                    diag_json = json.dumps(movie.movie_insights.diagnostics or {}, default=str)
                     await conn.execute(
                         """
                         INSERT INTO movie_insights (
-                            movie_id, discussion_count, scraped_at
+                            movie_id, discussion_count, scraped_at,
+                            pipeline_version, extraction_status, article_count,
+                            source_urls, diagnostics
                         )
-                        VALUES ($1, $2, $3)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
                         ON CONFLICT (movie_id) DO UPDATE SET
                             discussion_count=EXCLUDED.discussion_count,
-                            scraped_at=EXCLUDED.scraped_at
+                            scraped_at=EXCLUDED.scraped_at,
+                            pipeline_version=EXCLUDED.pipeline_version,
+                            extraction_status=EXCLUDED.extraction_status,
+                            article_count=EXCLUDED.article_count,
+                            source_urls=EXCLUDED.source_urls,
+                            diagnostics=EXCLUDED.diagnostics
                         """,
                         movie.id,
                         disc_count,
                         datetime.now(),
+                        movie.movie_insights.pipeline_version,
+                        movie.movie_insights.extraction_status,
+                        movie.movie_insights.article_count,
+                        list(movie.movie_insights.source_urls or []),
+                        diag_json,
                     )
 
     async def get_movies_by_tier(self, tier: str) -> List[Dict]:
@@ -319,8 +436,13 @@ class DatabaseManager:
         Existing queued/running rows are left alone (idempotent).
         A done row is re-queued only on explicit refresh or when the
         caller says the movie still needs insights.
+        A failed row respects a 30-minute cooldown unless explicitly refreshed,
+        and preserves its attempt count on automatic cooldown probes so a
+        permanently failing title cannot burn a full 3-attempt CPU retry
+        budget on every search.
         """
         requeue_done = bool(refresh or requeue_if_done)
+        explicit_refresh = bool(refresh)
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
@@ -330,14 +452,26 @@ class DatabaseManager:
                     status = 'queued',
                     title = EXCLUDED.title,
                     year = EXCLUDED.year,
+                    attempts = CASE
+                        WHEN extract_jobs.status = 'done' OR $5::boolean THEN 0
+                        ELSE extract_jobs.attempts
+                    END,
                     finished_at = NULL
-                WHERE extract_jobs.status = 'failed'
+                WHERE (
+                        extract_jobs.status = 'failed'
+                        AND (
+                            $5::boolean
+                            OR extract_jobs.finished_at IS NULL
+                            OR extract_jobs.finished_at < NOW() - INTERVAL '30 minutes'
+                        )
+                      )
                    OR (extract_jobs.status = 'done' AND $4::boolean)
                 """,
                 movie_id,
                 title,
                 year,
                 requeue_done,
+                explicit_refresh,
             )
 
     async def reclaim_stale_jobs(self) -> Dict:
@@ -443,4 +577,3 @@ class DatabaseManager:
                     err,
                     attempts,
                 )
-

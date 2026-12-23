@@ -59,6 +59,8 @@ class BatchProcessor:
                     movies.append(m)
             
             print(f"Filtered {len(all_movies)} down to {len(movies)} recent theater movies")
+        elif tier == "trending":
+            movies = await self.tmdb.get_trending_movies(window="week", limit=40)
         elif tier == "popular":
             movies = await self.tmdb.get_popular_movies(limit=1000)
         elif tier == "recent":
@@ -114,7 +116,7 @@ class BatchProcessor:
         movie_id = movie_data["id"]
         title = movie_data.get("title", "Unknown")
 
-        # Get detailed movie information
+        # Get detailed movie information (single call with credits/keywords/external_ids/release_dates)
         details = await self.tmdb.get_movie_details(movie_id)
         if not details:
             print(f"  Could not fetch details for {title}")
@@ -123,15 +125,17 @@ class BatchProcessor:
         # Format movie data
         formatted = self.tmdb.format_movie(details, tier)
 
-        # Search live articles and IMDb for insights
+        # Run universal insights pipeline
         year = formatted.get("year")
         imdb_id = formatted.get("imdb_id")
         insights = await self.insights.scrape_movie_insights(
-            title,
+            formatted["title"],
             year,
             imdb_id,
             movie_id=movie_id,
             overview=formatted.get("overview") or details.get("overview") or "",
+            release_date=formatted.get("release_date"),
+            details=details,
         )
 
         # Create EnhancedMovie object
@@ -143,7 +147,10 @@ class BatchProcessor:
         if insights:
             has_scene = insights.post_credits.has_scene
             egg_count = len(insights.easter_eggs)
-            msg = f"Post-credits={has_scene}, Easter eggs={egg_count}"
+            msg = (
+                f"Post-credits={has_scene} ({insights.post_credits.status}), "
+                f"Easter eggs={egg_count}"
+            )
             print(f"  ✓ Saved: {msg}")
         else:
             print("  ✓ Saved (no insights)")
@@ -197,14 +204,18 @@ class BatchProcessor:
                 # Get fresh data from TMDB
                 details = await self.tmdb.get_movie_details(movie["id"])
                 if details:
-                    # Scrape live articles for new insights
+                    tier_val = movie.get("tier") or "on-demand"
+                    formatted = self.tmdb.format_movie(details, tier_val)
                     insights = await self.insights.scrape_movie_insights(
-                        movie["title"], movie.get("year")
+                        formatted["title"],
+                        formatted.get("year"),
+                        formatted.get("imdb_id"),
+                        movie_id=movie["id"],
+                        overview=formatted.get("overview") or details.get("overview") or "",
+                        release_date=formatted.get("release_date"),
+                        details=details,
                     )
 
-                    # Format and save
-                    tier_val = movie.get("tier", "on-demand")
-                    formatted = self.tmdb.format_movie(details, tier_val)
                     enhanced_movie = EnhancedMovie(
                         **formatted, movie_insights=insights
                     )

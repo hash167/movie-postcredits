@@ -20,7 +20,7 @@ from src import telemetry  # otel-fix 2026-10-18: restore Honeycomb wiring
 
 
 def _parse_easter_eggs(easter_eggs):
-    """Normalize eggs to [{detail, significance}] from live columns."""
+    """Normalize eggs to [{detail, significance, sourceUrl?, confidence?, category?}] from live columns."""
     if isinstance(easter_eggs, str) and easter_eggs:
         try:
             easter_eggs = json.loads(easter_eggs)
@@ -47,7 +47,15 @@ def _parse_easter_eggs(easter_eggs):
         if not detail:
             continue
         significance = str(egg.get("significance") or "")
-        out.append({"detail": detail, "significance": significance})
+        item = {"detail": detail, "significance": significance}
+        src = egg.get("sourceUrl") or egg.get("source_url")
+        if src:
+            item["sourceUrl"] = str(src)
+        if egg.get("confidence"):
+            item["confidence"] = str(egg.get("confidence"))
+        if egg.get("category"):
+            item["category"] = str(egg.get("category"))
+        out.append(item)
     return out
 
 
@@ -58,14 +66,20 @@ def _post_credits_payload(row):
         return {"confidence": "processing"}
     if row.get("has_scene") is None:
         return None
+    has_scene = bool(row.get("has_scene", False))
+    status = row.get("post_credits_status") or ("confirmed_yes" if has_scene else "unknown")
     return {
-        "hasScene": bool(row.get("has_scene", False)),
+        "hasScene": has_scene,
         "sceneCount": row.get("scene_count", 0) or 0,
         "midCredits": row.get("mid_credits"),
         "postCredits": row.get("post_credits_desc"),
         "worthStaying": row.get("worth_staying"),
         "spoilerFreeHint": row.get("spoiler_free_hint"),
         "confidence": row.get("source_confidence", "medium"),
+        "status": status,
+        "creditsRuntimeMinutes": row.get("credits_runtime_minutes"),
+        "formatCaveat": row.get("format_caveat"),
+        "sources": row.get("post_credits_sources") or [],
     }
 
 
@@ -97,6 +111,8 @@ def _serialize_movie(row, extra=None):
         payload["tier"] = row.get("tier")
     if row.get("imdb_id") is not None or row.get("imdbId") is not None:
         payload["imdbId"] = row.get("imdbId") or row.get("imdb_id")
+    if row.get("extraction_status") is not None:
+        payload["extractionStatus"] = row.get("extraction_status")
     disc = row.get("discussion_count")
     if disc is None:
         disc = row.get("insight_discussion_count")
@@ -124,9 +140,61 @@ def _has_credits(row):
     return bool(row and row.get("has_scene"))
 
 
-def _needs_insights(row):
-    """Need extract when there are 0 eggs. TMDB credits alone are not done."""
+def should_auto_refresh(row, current_pipeline_version: Optional[int] = None, now: Optional[datetime] = None) -> bool:
+    """Release-date-aware freshness policy so new/upgraded movies never stay stuck at 0 eggs."""
+    from src.movie_insights import PIPELINE_VERSION, is_pre_release
+
     if not row:
+        return True
+    now_dt = now or datetime.now()
+    target_ver = current_pipeline_version if current_pipeline_version is not None else PIPELINE_VERSION
+    egg_count = _egg_count(row)
+    extraction_status = row.get("extraction_status") or ""
+    release_date = (row.get("release_date") or "").strip()
+    pc_status = row.get("post_credits_status") or ("confirmed_yes" if row.get("has_scene") else "unknown")
+
+    # Pre-release rows stay quiet until release window arrives, then auto-refresh
+    if extraction_status == "pre_release":
+        return not is_pre_release(release_date, today=now_dt.date())
+
+    # Legacy 0-egg rows analyzed by an older pipeline automatically refresh once
+    row_ver = row.get("pipeline_version") or 1
+    if egg_count == 0 and row_ver < target_ver:
+        return True
+
+    scraped_at = row.get("reddit_scraped_at") or row.get("scraped_at")
+    if isinstance(scraped_at, str):
+        try:
+            scraped_at = datetime.fromisoformat(scraped_at.replace("Z", "+00:00"))
+        except ValueError:
+            scraped_at = None
+    if scraped_at is not None and getattr(scraped_at, "tzinfo", None) is not None:
+        scraped_at = scraped_at.replace(tzinfo=None)
+
+    # Opening & early-release refresh windows (new releases gain articles over days 0..45)
+    if len(release_date) >= 10:
+        try:
+            rel_d = datetime.strptime(release_date[:10], "%Y-%m-%d").date()
+            days_since = (now_dt.date() - rel_d).days
+            if 0 <= days_since <= 14:
+                stale = scraped_at is None or (now_dt - scraped_at) >= timedelta(hours=24)
+                if stale and (egg_count == 0 or pc_status not in ("confirmed_yes", "confirmed_no")):
+                    return True
+            elif 15 <= days_since <= 45:
+                stale = scraped_at is None or (now_dt - scraped_at) >= timedelta(days=7)
+                if stale and egg_count < 3:
+                    return True
+        except ValueError:
+            pass
+
+    return False
+
+
+def _needs_insights(row):
+    """Need extract when there are 0 eggs or freshness policy requires an update."""
+    if not row:
+        return True
+    if should_auto_refresh(row):
         return True
     return _egg_count(row) == 0
 
@@ -415,17 +483,15 @@ async def search_movie(request: SearchRequest):
         except Exception as e:
             print(f"placeholder save failed: {e}")
 
-    # Do not await the live DDG+Ollama extract — proxy timeouts are shorter
-    # than the pipeline. GET /movie/{id} is the poll target.
-    # Only the extract worker runs Ollama; enqueue is idempotent.
-    # Search must kick extract even when TMDB already flagged credits.
-    # Do not requeue a finished 0-egg job (Reanalyze uses refresh=True).
+    # Re-queue finished 0-egg jobs when freshness policy allows (e.g. movie
+    # newly released, opening-week recheck, or upgraded pipeline version).
+    auto_refresh = should_auto_refresh(cached) if cached else False
     await db.enqueue_extract(
         movie_id,
         movie_data["title"],
         year,
         refresh=False,
-        requeue_if_done=False,
+        requeue_if_done=auto_refresh,
     )
 
     latest = await db.get_movie_by_id(movie_id)
